@@ -9,7 +9,7 @@ Telegram ◀──polling──▶ ECC ──X-AYAAN-Token──▶ gateway ─�
 
 ## Ask (개발 에이전트 결정 요청)
 
-`POST /api/v1/ask {question, options?}` → allowlist 전원에게 `[CLAUDE] 결정 필요` 메시지(옵션 버튼 `ask:<id8>:<idx>`)를 보내고 `{id, sent}`를 반환합니다. 사용자가 버튼을 누르거나 메시지에 답장하면 첫 답이 저장되고, `GET /api/v1/ask/{id}?wait=N`(최대 55초 long-poll)이 `{status:"ANSWERED", answer, by}`를 반환합니다. 메모리 보관(24시간)이라 재시작 시 404가 되며 `ecc-ask`는 exit 2로 끝납니다. Mac에서는 `ssh -L 8085:127.0.0.1:8085 <서버>` 또는 게이트웨이 라우트로 접근합니다.
+`POST /api/v1/ask {question, options?}` → allowlist 전원에게 `[CLAUDE] 결정 필요` 메시지(옵션 버튼 `ask:<id8>:<idx>`)를 보내고 `{id, sent}`를 반환합니다. 사용자가 버튼을 누르거나 메시지에 답장하면 첫 답이 저장되고, `GET /api/v1/ask/{id}?wait=N`(최대 55초 long-poll)이 `{status:"ANSWERED", answer, by}`를 반환합니다. 메모리 보관(24시간)이라 재시작 시 404가 되며 `ecc-ask`는 exit 2로 끝납니다. Mac의 `ecc-ask`가 delap으로 SSH 터널을 직접 엽니다(Mac → delap 방향만 사용). 연결 방향·클라이언트·종료 코드는 L4 [agent-ask](features/agent-ask.md)를 봅니다.
 
 | 모듈 | 책임 |
 |---|---|
