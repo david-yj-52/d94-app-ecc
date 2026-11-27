@@ -5,6 +5,7 @@ ECC(External Communication Channel)는 **Telegram 전용 채널**입니다. CLI 
 ## 기능
 
 - `POST /api/v1/notify` (`X-ECC-Token`): `{event, title, body, buttons?}`를 허용 사용자 전원에게 발송, `{sent: n}` 반환
+- `POST /api/v1/ask` + `GET /api/v1/ask/{id}?wait=50` (`X-ECC-Token`): Claude Code 등 개발 에이전트가 Telegram으로 결정을 묻고 답을 long-poll로 받음. 클라이언트 [scripts/ecc-ask](scripts/ecc-ask) (Mac 설정: `scripts/ecc-setup [ssh-host]` → 서버 .env의 토큰을 `~/.config/d94/ecc.env`에 저장, ssh 터널 자동)
 - Telegram 명령: `/run <이슈키> [tool]`, `/task <프롬프트>`, `/tasks`, `/quota`, `/resume <id>`, `/cancel <id>`
 - 버튼 callback_data: `ayn:<action>:<taskId>` (resume/cancel), `ayn:run:<이슈키>:<tool>`, `ayn:task:<id>`
 - Eureka 등록, GHCR 이미지 + Docker Compose 배포

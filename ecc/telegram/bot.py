@@ -1,3 +1,4 @@
+import asyncio
 import functools
 import re
 import time
@@ -21,6 +22,90 @@ ACTIVE = ("QUEUED", "RUNNING", "PAUSED")
 MAX_TEXT = 4000
 # ponytail: in-memory, single instance; prompts are lost on restart (callback then says expired)
 _prompts: dict[str, tuple[str, float]] = {}
+
+# ponytail: in-memory asks for Claude Code decisions; lost on restart (GET → 404, client exits 2).
+# Redis if questions must survive a redeploy.
+_ASK_TTL = 86400
+_asks: dict[str, dict] = {}
+_ask_msgs: dict[tuple[int, int], str] = {}  # (chat_id, message_id) → ask id, for text replies
+
+
+def create_ask(question: str, options: list[str]) -> str:
+    now = time.monotonic()
+    for k in [k for k, a in _asks.items() if a["exp"] < now]:
+        del _asks[k]
+    for m in [m for m, k in _ask_msgs.items() if k not in _asks]:
+        del _ask_msgs[m]
+    aid = uuid.uuid4().hex[:8]
+    _asks[aid] = {"question": question, "options": options, "answer": None,
+                  "by": None, "event": asyncio.Event(), "exp": now + _ASK_TTL}
+    return aid
+
+
+def get_ask(aid: str) -> dict | None:
+    a = _asks.get(aid)
+    return a if a and a["exp"] >= time.monotonic() else None
+
+
+def answer_ask(aid: str, answer: str, by: int) -> str:
+    """Returns 'ok', 'gone' or 'done' (first answer wins)."""
+    a = get_ask(aid)
+    if a is None:
+        return "gone"
+    if a["answer"] is not None:
+        return "done"
+    a["answer"], a["by"] = answer, by
+    a["event"].set()
+    return "ok"
+
+
+def render_ask(question: str, options: list[str]) -> str:
+    hint = "버튼을 누르거나 이 메시지에 답장하세요." if options else "이 메시지에 답장하세요."
+    return f"[CLAUDE] 결정 필요\n\n{question}\n\n{hint}"
+
+
+def ask_keyboard(aid: str, options: list[str]) -> InlineKeyboardMarkup | None:
+    if not options:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=o, callback_data=f"ask:{aid}:{i}")]
+        for i, o in enumerate(options)
+    ])
+
+
+def remember_ask_message(chat_id: int, message_id: int, aid: str) -> None:
+    _ask_msgs[(chat_id, message_id)] = aid
+
+
+_ASK_RESULT = {
+    "ok": "답변 전달: {}", "gone": "만료된 질문입니다.", "done": "이미 답변된 질문입니다.",
+}
+
+
+async def handle_ask_callback(query: CallbackQuery) -> None:
+    if not query.from_user or not _authorized(query.from_user.id):
+        return await query.answer("허용되지 않은 사용자입니다.", show_alert=True)
+    parts = (query.data or "").split(":")
+    a = get_ask(parts[1]) if len(parts) == 3 else None
+    if a is None or not parts[2].isdigit() or int(parts[2]) >= len(a["options"]):
+        return await query.answer(_ASK_RESULT["gone"])
+    choice = a["options"][int(parts[2])]
+    result = answer_ask(parts[1], choice, query.from_user.id)
+    await query.answer()
+    if query.message and result == "ok":
+        await query.message.edit_text(f"{a['question']}\n\n✅ {choice}")
+    elif query.message:
+        await query.message.answer(_ASK_RESULT[result])
+
+
+async def handle_ask_reply(message: Message) -> None:
+    if not message.from_user or not _authorized(message.from_user.id):
+        return
+    aid = _ask_msgs.get((message.chat.id, message.reply_to_message.message_id))
+    if aid is None:
+        return await message.answer("답장할 수 있는 질문이 아닙니다.")
+    result = answer_ask(aid, message.text or "", message.from_user.id)
+    await message.answer(_ASK_RESULT[result].format((message.text or "")[:200]))
 
 
 def guard_ayaan(fn):
@@ -233,6 +318,14 @@ def build_dispatcher(ayaan) -> Dispatcher:
     @dp.callback_query(F.data.startswith("ayn:"))
     async def cb(query: CallbackQuery):
         await handle_callback(query, ayaan)
+
+    @dp.callback_query(F.data.startswith("ask:"))
+    async def ask_cb(query: CallbackQuery):
+        await handle_ask_callback(query)
+
+    @dp.message(F.reply_to_message, F.text, ~F.text.startswith("/"))
+    async def ask_reply(message: Message):
+        await handle_ask_reply(message)
 
     return dp
 

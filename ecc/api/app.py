@@ -5,13 +5,22 @@ from contextlib import asynccontextmanager
 from typing import Literal
 
 from aiogram import Bot
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ecc.ayaan_client import AyaanClient
 from ecc.config.settings import get_settings
-from ecc.telegram.bot import notify_keyboard, render_notify, run_bot
+from ecc.telegram.bot import (
+    ask_keyboard,
+    create_ask,
+    get_ask,
+    notify_keyboard,
+    remember_ask_message,
+    render_ask,
+    render_notify,
+    run_bot,
+)
 
 settings = get_settings()
 log = logging.getLogger(__name__)
@@ -98,3 +107,43 @@ async def notify(body: NotifyBody, request: Request, _auth: None = Depends(requi
     if sent == 0 and settings.allowed_user_ids:
         return JSONResponse({"sent": 0}, status_code=502)  # nobody got it: let ayaan retry
     return {"sent": sent}
+
+
+class AskBody(BaseModel):
+    question: str = Field(min_length=1, max_length=3500)
+    options: list[str] = Field(default_factory=list, max_length=8)
+
+
+@app.post("/api/v1/ask")
+async def ask(body: AskBody, request: Request, _auth: None = Depends(require_api_token)):
+    options = [o.strip()[:60] for o in body.options if o.strip()]
+    aid = create_ask(body.question, options)
+    text, markup = render_ask(body.question, options), ask_keyboard(aid, options)
+    sent = 0
+    for uid in sorted(settings.allowed_user_ids):
+        try:
+            msg = await request.app.state.bot.send_message(uid, text, reply_markup=markup)
+            remember_ask_message(uid, msg.message_id, aid)
+            sent += 1
+        except Exception:
+            log.warning("ask send failed for user %s", uid, exc_info=True)
+    if sent == 0:
+        return JSONResponse({"id": aid, "sent": 0}, status_code=502)
+    return {"id": aid, "sent": sent}
+
+
+@app.get("/api/v1/ask/{aid}")
+async def ask_status(aid: str, wait: float = Query(default=0, ge=0, le=55),
+                     _auth: None = Depends(require_api_token)):
+    """Long-poll: blocks up to `wait` s for the answer (kept under typical gateway timeouts)."""
+    a = get_ask(aid)
+    if a is None:
+        raise HTTPException(status_code=404, detail="unknown or expired ask")
+    if a["answer"] is None and wait:
+        try:
+            await asyncio.wait_for(a["event"].wait(), wait)
+        except TimeoutError:
+            pass
+    if a["answer"] is None:
+        return {"status": "PENDING"}
+    return {"status": "ANSWERED", "answer": a["answer"], "by": a["by"]}

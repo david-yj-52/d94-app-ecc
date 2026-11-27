@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Set up ecc-ask on this Mac: fetch ECC_API_TOKEN from the server, write ~/.config/d94/ecc.env,
+# put ecc-ask on PATH, and check the connection.   Usage: scripts/ecc-setup [ssh-host] [ecc-dir]
+set -euo pipefail
+HOST="${1:-delap}"
+DIR="${2:-/home/delapp/data/app/ecc}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+TOKEN="$(ssh -o BatchMode=yes "$HOST" "grep '^ECC_API_TOKEN=' '$DIR/.env'" | tail -1 | cut -d= -f2- | tr -d '\r\"'"'")"
+[ -n "$TOKEN" ] || { echo "ECC_API_TOKEN not found in $HOST:$DIR/.env" >&2; exit 1; }
+
+mkdir -p ~/.config/d94
+umask 077
+printf 'ECC_SSH_HOST=%s\nECC_API_TOKEN=%s\n' "$HOST" "$TOKEN" > ~/.config/d94/ecc.env
+chmod 600 ~/.config/d94/ecc.env
+echo "wrote ~/.config/d94/ecc.env (token ${#TOKEN} chars)"
+
+mkdir -p ~/.local/bin
+ln -sf "$HERE/ecc-ask" ~/.local/bin/ecc-ask
+echo "linked ~/.local/bin/ecc-ask"
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "note: add ~/.local/bin to PATH" ;; esac
+
+printf 'ping: '
+"$HERE/ecc-ask" --ping

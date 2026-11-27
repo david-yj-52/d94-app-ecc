@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Ask the user a question over Telegram (via ECC) and print the answer.
+
+    ecc-ask "질문" ["옵션1" "옵션2" ...]
+
+No options → free-text answer (Telegram reply). Prints the answer on stdout, exit 0.
+Exit 2: ask lost (ECC restart/expired). Exit 3: timed out. Exit 1: request error.
+
+Config (env, or ~/.config/d94/ecc.env as KEY=VALUE lines; scripts/ecc-setup writes it):
+  ECC_SSH_HOST   if set (and ECC_URL is not), open an ssh tunnel to this host's 127.0.0.1:8085
+  ECC_URL        direct URL instead of the tunnel, e.g. http://127.0.0.1:8085
+  ECC_API_TOKEN  X-ECC-Token
+  ECC_ASK_TIMEOUT  seconds to wait in total, default 3600
+"""
+import atexit
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def conf(key: str, default: str = "") -> str:
+    if key in os.environ:
+        return os.environ[key]
+    f = Path.home() / ".config/d94/ecc.env"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() == key:
+                return v.strip().strip("'\"")
+    return default
+
+
+_tunnel: dict = {}
+
+
+def base_url() -> str:
+    """ECC_URL, or a private ssh -L tunnel to ECC_SSH_HOST (reopened if it died)."""
+    if os.environ.get("ECC_URL") or not conf("ECC_SSH_HOST"):
+        return conf("ECC_URL", "http://127.0.0.1:8085").rstrip("/")
+    p = _tunnel.get("proc")
+    if p is None or p.poll() is not None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        p = subprocess.Popen(
+            ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+             "-o", "ServerAliveInterval=30", "-L", f"{port}:127.0.0.1:8085", conf("ECC_SSH_HOST")],
+            stdin=subprocess.DEVNULL,
+        )
+        atexit.register(p.terminate)
+        for _ in range(50):  # up to 10s for the forward to come up
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                if p.poll() is not None:
+                    break
+                time.sleep(0.2)
+        _tunnel.update(proc=p, url=f"http://127.0.0.1:{port}")
+    return _tunnel["url"]
+
+
+def call(method: str, path: str, body: dict | None = None, timeout: float = 30):
+    req = urllib.request.Request(
+        base_url() + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={"X-ECC-Token": conf("ECC_API_TOKEN"), "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 1
+    if argv == ["--ping"]:  # connectivity + token check, sends nothing to Telegram
+        try:
+            call("GET", "/api/v1/ask/ping")
+        except urllib.error.HTTPError as e:
+            print({404: "ok", 401: "bad token"}.get(e.code, f"HTTP {e.code}"))
+            return 0 if e.code == 404 else 1
+        except (urllib.error.URLError, OSError) as e:
+            print(f"unreachable: {e}")
+            return 1
+        print("unexpected 2xx")
+        return 1
+    try:
+        aid = call("POST", "/api/v1/ask", {"question": argv[0], "options": argv[1:]})["id"]
+    except (urllib.error.URLError, OSError) as e:
+        print(f"ecc-ask: send failed: {e}", file=sys.stderr)
+        return 1
+    print(f"ecc-ask: asked {aid}, waiting…", file=sys.stderr)
+    deadline = time.monotonic() + float(conf("ECC_ASK_TIMEOUT", "3600"))
+    while time.monotonic() < deadline:
+        try:
+            r = call("GET", f"/api/v1/ask/{aid}?wait=50", timeout=70)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print("ecc-ask: ask lost (ECC restarted or expired)", file=sys.stderr)
+                return 2
+            time.sleep(5)  # transient gateway/server error: keep waiting
+            continue
+        except (urllib.error.URLError, OSError):
+            time.sleep(5)
+            continue
+        if r["status"] == "ANSWERED":
+            print(r["answer"])
+            return 0
+    print(f"ecc-ask: timed out ({aid})", file=sys.stderr)
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
